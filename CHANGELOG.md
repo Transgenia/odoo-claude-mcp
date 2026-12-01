@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — `values` sent as a JSON string (Transgenia, 2026-12-01)
+
+Some MCP clients drop the `"type": ["object", "array"]` union of
+`odoo_create.values` and then send the dict as a JSON-encoded string. The MCP
+SDK rejected those calls before the handler ran
+(`Input validation error: '...' is not of type 'object', 'array'`), which
+pushed callers to `odoo_execute` as a workaround.
+
+- `odoo_create.values` is now `anyOf` object / array of objects / string;
+  `odoo_write.values` is `anyOf` object / string.
+- Both handlers decode a string with `json.loads` and require a dict (or a
+  list of dicts for `odoo_create`). Anything else is refused before any RPC,
+  with an error that never echoes the payload.
+- Calls that already sent a dict or a list of dicts are unchanged.
+- Tests: `odoo-rpc-mcp/tests/test_values_schema.py`.
+
 ### Changed — default read language (Transgenia, 2026-11-23)
 
 Odoo returns translatable fields in `en_US` when an RPC call has no `lang`
