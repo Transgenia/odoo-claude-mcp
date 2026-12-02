@@ -2627,8 +2627,17 @@ TOOLS = [
                 "connection": {"type": "string", "default": "default"},
                 "model": {"type": "string"},
                 "values": {
-                    "type": ["object", "array"],
-                    "description": "Field values dict, or list of dicts for batch create",
+                    # anyOf, not a type union: some MCP clients drop
+                    # `"type": [...]` and then send the dict as a JSON string.
+                    "anyOf": [
+                        {"type": "object", "additionalProperties": True},
+                        {"type": "array", "items": {"type": "object", "additionalProperties": True}},
+                        {"type": "string", "description": "JSON-encoded dict or list of dicts"},
+                    ],
+                    "description": (
+                        "Field values dict, or list of dicts for batch create "
+                        "(a JSON-encoded string is also accepted)"
+                    ),
                 },
             },
             "required": ["model", "values"],
@@ -2643,7 +2652,13 @@ TOOLS = [
                 "connection": {"type": "string", "default": "default"},
                 "model": {"type": "string"},
                 "ids": {"type": "array", "items": {"type": "integer"}},
-                "values": {"type": "object", "description": "Field values to update"},
+                "values": {
+                    "anyOf": [
+                        {"type": "object", "additionalProperties": True},
+                        {"type": "string", "description": "JSON-encoded dict"},
+                    ],
+                    "description": "Field values to update (a JSON-encoded string is also accepted)",
+                },
             },
             "required": ["model", "ids", "values"],
         },
@@ -5483,6 +5498,29 @@ def _github_api_call(endpoint: str, method: str = "GET",
             return {"error": err_body, "status": e.code}
 
 
+def _coerce_values(values: Any, allow_list: bool = False) -> Any:
+    """Normalise the `values` argument of odoo_create / odoo_write.
+
+    Some MCP clients send `values` as a JSON-encoded string instead of an
+    object. Decode it, then require a dict (or a list of dicts when
+    `allow_list`). The error never echoes the payload.
+    """
+    if isinstance(values, str):
+        try:
+            values = json.loads(values)
+        except ValueError as e:
+            raise ValueError(f"'values' is a string but not valid JSON: {e}") from None
+    if isinstance(values, dict):
+        return values
+    if allow_list and isinstance(values, list) and all(isinstance(v, dict) for v in values):
+        return values
+    expected = "an object or a list of objects" if allow_list else "an object"
+    raise ValueError(
+        f"'values' must be {expected} (or a JSON string encoding one), "
+        f"got {type(values).__name__}"
+    )
+
+
 def _execute_tool(name: str, args: dict) -> Any:
     """Dispatch one tool call.
 
@@ -6262,7 +6300,7 @@ def _execute_tool_impl(name: str, args: dict) -> Any:
         return conn.execute_kw(args["model"], "search_count", [args.get("domain", [])])
 
     elif name == "odoo_create":
-        vals = args["values"]
+        vals = _coerce_values(args["values"], allow_list=True)
         if isinstance(vals, dict):
             vals = [vals]
         ids = []
@@ -6274,9 +6312,10 @@ def _execute_tool_impl(name: str, args: dict) -> Any:
         return {"created_ids": ids}
 
     elif name == "odoo_write":
-        result = conn.execute_kw(args["model"], "write", [args["ids"], args["values"]])
+        vals = _coerce_values(args["values"])
+        result = conn.execute_kw(args["model"], "write", [args["ids"], vals])
         # Live refresh: notify form views to update specific fields
-        _notify_live_refresh(conn, "field", args["model"], args["ids"], args["values"])
+        _notify_live_refresh(conn, "field", args["model"], args["ids"], vals)
         return {"success": result, "ids": args["ids"]}
 
     elif name == "odoo_unlink":
