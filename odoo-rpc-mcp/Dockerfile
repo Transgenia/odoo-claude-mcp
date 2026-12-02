@@ -22,8 +22,13 @@ COPY --chmod=644 requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY --chmod=644 server.py .
+COPY --chmod=644 session_store.py .
 COPY --chmod=644 google_service.py .
 COPY --chmod=644 telegram_service.py .
+COPY --chmod=644 telegram_subscriptions.py .
+COPY --chmod=644 centrifugo_client.py .
+COPY --chmod=644 centrifugo_token.py .
+COPY --chmod=644 telegram_agent.py .
 COPY --chmod=644 ai_usage_log.py .
 COPY --chmod=644 ai_vision_service.py .
 COPY --chmod=644 ai_invoice_engine.py .
@@ -33,6 +38,10 @@ COPY --chmod=644 admin_filestore.py .
 COPY --chmod=644 metrics.py .
 COPY --chmod=644 bg_validators.py .
 COPY --chmod=644 pdf_sanitizer.py .
+# Fase 0 rescate (2026-09-03): in-proc schema cache, OTLP tracing, VoBo gating.
+COPY --chmod=644 schema_cache.py .
+COPY --chmod=644 otel_bootstrap.py .
+COPY --chmod=644 vobo_middleware.py .
 
 RUN useradd -m -s /bin/bash mcp && \
     mkdir -p /data && chown mcp:mcp /data

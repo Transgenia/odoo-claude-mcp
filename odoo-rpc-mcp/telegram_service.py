@@ -13,22 +13,33 @@ from typing import Any
 
 logger = logging.getLogger("telegram-service")
 
-TELEGRAM_CONFIG_FILE = Path(os.environ.get(
-    "TELEGRAM_CONFIG_FILE", "/data/telegram_config.json"
-))
-TELEGRAM_SESSION_PATH = os.environ.get(
-    "TELEGRAM_SESSION_PATH", "/data/telegram_session"
-)
+# Strict session model: no global TELEGRAM_SESSION_PATH/TELEGRAM_CONFIG_FILE
+# fallbacks — session/config paths are always per principal (+ phone) and
+# supplied explicitly by the server.
 
 
 class TelegramServiceManager:
     """Manages Telegram client authentication and messaging."""
 
-    def __init__(self):
+    def __init__(self, session_path: str, config_file, key: str):
+        # Strict session model: per-principal paths are REQUIRED — there is
+        # no shared/global session or config fallback. The caller (server.py
+        # _tg()) always derives them from the principal + bound phone.
+        if not session_path or not config_file or not key:
+            raise ValueError(
+                "TelegramServiceManager requires explicit session_path, "
+                "config_file and key (strict session model — no global fallback)."
+            )
+        self.key = key
+        self._session_path = session_path
+        self._config_file = Path(config_file)
+        # Per-principal subscription allow-list (admin-assigned). До config-а.
+        self._subs_file = str(self._config_file.parent / "telegram_subscriptions.json")
         self._client = None
         self._api_id = None
         self._api_hash = None
         self._phone_code_hash = None
+        self._loop = None
         self._load_config()
 
     def _load_config(self):
@@ -37,9 +48,9 @@ class TelegramServiceManager:
         self._api_hash = os.environ.get("TELEGRAM_API_HASH", "")
 
         # From config file
-        if TELEGRAM_CONFIG_FILE.exists():
+        if self._config_file.exists():
             try:
-                data = json.loads(TELEGRAM_CONFIG_FILE.read_text())
+                data = json.loads(self._config_file.read_text())
                 if not self._api_id:
                     self._api_id = str(data.get("api_id", ""))
                 if not self._api_hash:
@@ -51,8 +62,8 @@ class TelegramServiceManager:
             self._init_client()
 
     def _save_config(self):
-        TELEGRAM_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        TELEGRAM_CONFIG_FILE.write_text(json.dumps({
+        self._config_file.parent.mkdir(parents=True, exist_ok=True)
+        self._config_file.write_text(json.dumps({
             "api_id": int(self._api_id),
             "api_hash": self._api_hash,
         }, indent=2))
@@ -60,40 +71,114 @@ class TelegramServiceManager:
     def _init_client(self):
         try:
             import asyncio
+            import threading
             from telethon import TelegramClient
 
-            # Ensure we have an event loop for this thread
-            try:
-                loop = asyncio.get_event_loop()
-                if loop.is_closed():
-                    raise RuntimeError
-            except RuntimeError:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-
+            # Persistent event loop in a dedicated daemon thread — required so
+            # live NewMessage handlers can fire. ALL ops dispatch onto it via
+            # _run() (run_coroutine_threadsafe), replacing the old per-call
+            # run_until_complete model which couldn't host live handlers.
+            loop = asyncio.new_event_loop()
             self._loop = loop
+            self._loop_thread = threading.Thread(
+                target=self._run_loop_forever, daemon=True, name=f"tg-loop-{self.key}",
+            )
+            self._loop_thread.start()
+
             self._client = TelegramClient(
-                TELEGRAM_SESSION_PATH,
+                self._session_path,
                 int(self._api_id),
                 self._api_hash,
                 loop=loop,
             )
-            loop.run_until_complete(self._client.connect())
-            if loop.run_until_complete(self._client.is_user_authorized()):
-                me = loop.run_until_complete(self._client.get_me())
+            self._run(self._client.connect())
+            if self._run(self._client.is_user_authorized()):
+                me = self._run(self._client.get_me())
                 logger.info(
-                    f"Telegram: authenticated as {me.first_name} "
+                    f"Telegram[{self.key}]: authenticated as {me.first_name} "
                     f"(@{me.username or 'no username'})"
                 )
+                self._start_push_listener()
             else:
-                logger.info("Telegram: connected but not authorized (call telegram_auth)")
+                logger.info(f"Telegram[{self.key}]: connected but not authorized (call telegram_auth)")
         except Exception as e:
             logger.warning(f"Telegram client init failed: {e}")
             self._client = None
 
-    def _run(self, coro):
-        """Run an async coroutine synchronously."""
-        return self._loop.run_until_complete(coro)
+    def _run_loop_forever(self):
+        import asyncio
+        asyncio.set_event_loop(self._loop)
+        self._loop.run_forever()
+
+    def disconnect(self):
+        """Disconnect the Telethon client and stop its event loop.
+
+        Releases the SQLite session-file lock so another process (or a later
+        re-auth) can open it cleanly. Safe to call repeatedly.
+        """
+        try:
+            if self._client is not None and self._loop is not None:
+                self._run(self._client.disconnect(), timeout=10)
+        except Exception as e:
+            logger.warning(f"Telegram[{self.key}]: disconnect failed: {e}")
+        try:
+            if self._loop is not None and self._loop.is_running():
+                self._loop.call_soon_threadsafe(self._loop.stop)
+        except Exception:
+            pass
+        self._client = None
+        self._loop = None
+
+    def _start_push_listener(self):
+        """Register a NewMessage handler that publishes incoming messages to
+        the Centrifugo channel ``telegram:<principal>``. Stays idle (no-op) if
+        Centrifugo isn't configured, so single-user/offline setups are unaffected.
+        """
+        try:
+            from telethon import events
+            import centrifugo_client
+            if not centrifugo_client.is_configured():
+                logger.info(f"Telegram[{self.key}]: push listener idle (Centrifugo not configured)")
+                return
+
+            async def _on_new_message(event):
+                try:
+                    # Subscription allow-list (admin per principal; None = allow ALL)
+                    try:
+                        import telegram_subscriptions as _tsub
+                        _allowed = _tsub.allowed_chats(self._subs_file)
+                        if _allowed is not None and event.chat_id not in _allowed:
+                            return
+                    except Exception:
+                        pass
+                    m = event.message
+                    try:
+                        s = await event.get_sender()
+                        nm = ((getattr(s, "first_name", "") or "")
+                              + ((" " + s.last_name) if getattr(s, "last_name", None) else "")).strip()
+                        un = getattr(s, "username", "") or ""
+                        frm = nm or (f"@{un}" if un else str(event.sender_id))
+                    except Exception:
+                        frm = str(getattr(event, "sender_id", ""))
+                    centrifugo_client.publish(f"telegram:{self.key}", {
+                        "chat_id": event.chat_id,
+                        "msg_id": m.id,
+                        "from": frm,
+                        "text": m.text or "",
+                        "date": m.date.isoformat() if m.date else "",
+                    })
+                except Exception as e:  # noqa: BLE001 — push is best-effort
+                    logger.warning(f"Telegram[{self.key}] push handler error: {e}")
+
+            self._client.add_event_handler(_on_new_message, events.NewMessage(incoming=True))
+            logger.info(f"Telegram[{self.key}]: NewMessage push listener active -> telegram:{self.key}")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"Telegram[{self.key}] push listener failed: {e}")
+
+    def _run(self, coro, timeout: int = 60):
+        """Dispatch a coroutine onto the persistent loop thread and wait."""
+        import asyncio
+        return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout)
 
     @property
     def is_authenticated(self) -> bool:
@@ -121,6 +206,12 @@ class TelegramServiceManager:
             return {"status": "error", "message": "Not configured. Call telegram_configure first."}
 
         try:
+            # Reconnect a dropped transport before starting the login flow —
+            # mirrors is_authenticated(); without it a stale disconnected client
+            # raises "Cannot send requests while disconnected" (e.g. after the
+            # server revokes a dead authkey).
+            if not self._client.is_connected():
+                self._run(self._client.connect())
             result = self._run(self._client.send_code_request(phone))
             self._phone_code_hash = result.phone_code_hash
             return {
@@ -137,6 +228,10 @@ class TelegramServiceManager:
             return {"status": "error", "message": "Not configured."}
 
         try:
+            # Same reconnect guard as auth_send_code — verify must not fail on a
+            # dropped transport.
+            if not self._client.is_connected():
+                self._run(self._client.connect())
             self._run(self._client.sign_in(
                 phone=phone,
                 code=code,
@@ -176,6 +271,11 @@ class TelegramServiceManager:
         if not self.is_authenticated:
             return {"status": "not_authenticated"}
         me = self._run(self._client.get_me())
+        if me is None:
+            # is_user_authorized() passed a moment ago but the server then
+            # rejected the authkey (AUTH_KEY_UNREGISTERED) — report cleanly
+            # instead of crashing on None.first_name.
+            return {"status": "not_authenticated"}
         return {
             "status": "authenticated",
             "user": me.first_name,
@@ -264,6 +364,51 @@ class TelegramServiceManager:
             "date": sent.date.isoformat() if sent.date else "",
         }
 
+    def send_file(self, chat: str | int, file_path: str,
+                  caption: str = "", reply_to: int = 0) -> dict:
+        """Send a file/document to a chat. Path confinement is the caller's job."""
+        if not self.is_authenticated:
+            raise Exception("Not authenticated.")
+
+        entity = self._resolve_entity(chat)
+        kwargs: dict[str, Any] = {}
+        if caption:
+            kwargs["caption"] = caption
+        if reply_to:
+            kwargs["reply_to"] = reply_to
+
+        sent = self._run(self._client.send_file(entity, file_path, **kwargs))
+        return {
+            "status": "sent",
+            "id": sent.id,
+            "chat": str(chat),
+            "file": file_path,
+            "date": sent.date.isoformat() if sent.date else "",
+        }
+
+    def download_media(self, chat: str | int, message_id: int,
+                       dest_path: str) -> dict:
+        """Download media from a specific message to dest_path (caller-confined)."""
+        if not self.is_authenticated:
+            raise Exception("Not authenticated.")
+
+        entity = self._resolve_entity(chat)
+        msgs = self._run(self._client.get_messages(entity, ids=message_id))
+        msg = msgs[0] if isinstance(msgs, list) else msgs
+        if msg is None:
+            return {"error": "message_not_found", "message_id": message_id}
+        if not msg.media:
+            return {"error": "no_media", "message_id": message_id}
+
+        saved = self._run(self._client.download_media(msg, file=dest_path))
+        return {
+            "status": "downloaded",
+            "message_id": message_id,
+            "path": saved,
+            "size_bytes": (os.path.getsize(saved)
+                           if saved and os.path.exists(saved) else 0),
+        }
+
     def _resolve_entity(self, chat: str | int):
         """Resolve a chat by username, phone, or ID."""
         if isinstance(chat, int) or (isinstance(chat, str) and chat.lstrip("-").isdigit()):
@@ -286,3 +431,46 @@ class TelegramServiceManager:
         if username:
             return f"{name} (@{username})" if name else f"@{username}"
         return name or str(sender.id)
+
+
+class TelegramRegistry:
+    """Per-principal Telegram clients.
+
+    Telegram identity is per USER (one human account), shared across that
+    user's MCP sessions — so we key by '<principal>:<phone_tag>', NOT by
+    session. This is the deliberate counterpart to the per-SESSION Odoo
+    connection registry: two MCP sessions of the same human (same phone)
+    share one Telegram client, but two humans never share one. Strict
+    session model: un-identified callers are refused upstream (no global
+    fallback key).
+    """
+
+    def __init__(self):
+        import threading
+        self._mgrs: dict[str, TelegramServiceManager] = {}
+        self._lock = threading.Lock()
+
+    def for_user(self, key: str, session_path: str,
+                 config_file) -> TelegramServiceManager:
+        with self._lock:
+            mgr = self._mgrs.get(key)
+            if mgr is None:
+                mgr = TelegramServiceManager(
+                    session_path=session_path, config_file=config_file, key=key,
+                )
+                self._mgrs[key] = mgr
+            return mgr
+
+    def keys(self) -> list:
+        with self._lock:
+            return list(self._mgrs.keys())
+
+    def disconnect(self, key: str) -> bool:
+        """Disconnect and evict one client (orphan reaper / admin revoke)."""
+        with self._lock:
+            mgr = self._mgrs.pop(key, None)
+        if mgr is None:
+            return False
+        mgr.disconnect()
+        logger.info(f"Telegram[{key}]: client disconnected and evicted")
+        return True
